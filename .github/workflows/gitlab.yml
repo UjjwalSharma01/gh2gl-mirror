@@ -41,7 +41,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 25
+      max-parallel: 15
       matrix:
         batch: ${{ fromJson(needs.discover.outputs.batches) }}
     steps:
@@ -54,7 +54,7 @@ jobs:
           REPOS_JSON: ${{ needs.discover.outputs.repos }}
           BATCH_INDEX: ${{ matrix.batch }}
           BATCH_COUNT: ${{ needs.discover.outputs.batch_count }}
-          CONCURRENCY: '3'
+          CONCURRENCY: '2'
           GH_USER: ${{ github.repository_owner }}
           GH_TOKEN: ${{ secrets.GH_PAT }}
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
