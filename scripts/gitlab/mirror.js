@@ -73,8 +73,18 @@ const namespaceId = () => (namespacePromise ??= resolveNamespaceId().catch((err)
 // GitLab has no website field, so the GitHub homepage rides along in the description.
 const projectDescription = (repo) => [repo.description, repo.homepage].filter(Boolean).join(" · ");
 
+// GitLab rejects paths with consecutive special characters, such as "__".
+const projectPath = (name) => glSlug(name).replace(/[-_.]{2,}/g, (run) => run[0]);
+
+const githubUrl = (repo) => `https://x-access-token:${GH_TOKEN}@github.com/${GH_USER}/${repo}.git`;
+
 async function ensureProject(repo, log) {
-  const path = glSlug(repo.name);
+  const path = projectPath(repo.name);
+  // Two repos sharing a path would force-push over each other's backup.
+  const clash = JSON.parse(REPOS_JSON).find(
+    (other) => other.name !== repo.name && projectPath(other.name).toLowerCase() === path.toLowerCase(),
+  );
+  if (clash) throw new Error(`GitLab path '${path}' is also wanted by '${clash.name}'; rename one on GitHub`);
   const enc = encodeURIComponent(`${GITLAB_NAMESPACE}/${path}`);
   const res = await gl(`/projects/${enc}`, { raw: true });
   const description = projectDescription(repo);
@@ -92,19 +102,22 @@ async function ensureProject(repo, log) {
   }
   if (res.status !== 404) throw glError(res);
 
-  await gl("/projects", {
-    method: "POST",
-    body: { name: repo.name, path, namespace_id: await namespaceId(), visibility: "private", description },
-  });
+  // Project names must start with a letter, digit, emoji or underscore.
+  const name = repo.name.replace(/^[-.]+/, "") || path;
+  const body = { name, path, namespace_id: await namespaceId(), visibility: "private", description };
+  // The object format is fixed at creation, and a SHA-1 project refuses SHA-256 pushes.
+  const refs = await remoteRefs(githubUrl(repo.name));
+  if ([...(refs?.values() ?? [])].some((sha) => sha.length === 64)) body.repository_object_format = "sha256";
+  await gl("/projects", { method: "POST", body });
   log("created project");
   return path;
 }
 
-function mirror(repo, glPath, log) {
-  const ghUrl = `https://x-access-token:${GH_TOKEN}@github.com/${GH_USER}/${repo}.git`;
+async function mirror(repo, glPath, log) {
+  const ghUrl = githubUrl(repo);
   const glUrl = `https://oauth2:${GITLAB_TOKEN}@${GITLAB_HOST}/${GITLAB_NAMESPACE}/${glPath}.git`;
 
-  if (sameRefs(remoteRefs(ghUrl), remoteRefs(glUrl))) {
+  if (sameRefs(await remoteRefs(ghUrl), await remoteRefs(glUrl))) {
     log("refs already match, clone skipped");
     return "unchanged";
   }
@@ -112,8 +125,12 @@ function mirror(repo, glPath, log) {
   const work = mkdtempSync(join(tmpdir(), "mirror-"));
   try {
     const bare = join(work, `${glPath}.git`);
-    git(["clone", "--mirror", ghUrl, bare]);
-    const { out } = git(["-C", bare, "push", "--mirror", glUrl]);
+    await git(["clone", "--mirror", ghUrl, bare]);
+    // A mirror clone carries only LFS pointers; GitLab rejects the push unless the objects are there first.
+    const lfs = { timeoutMs: 45 * 60_000 };
+    await git(["-C", bare, "lfs", "fetch", "--all", "origin"], lfs);
+    await git(["-C", bare, "lfs", "push", "--all", glUrl], lfs);
+    const { out } = await git(["-C", bare, "push", "--mirror", glUrl]);
     if (out) log(out);
     return out.includes("Everything up-to-date") ? "unchanged" : "updated";
   } finally {
@@ -128,6 +145,8 @@ function writeResult(repo, status) {
     writeFileSync(join(RESULTS_DIR, `${repo}.txt`), status);
   } catch {}
 }
+
+const failures = [];
 
 const ICON = { updated: "✓", unchanged: "—", failed: "⚠" };
 
@@ -145,6 +164,7 @@ async function handle(repo) {
     });
   } catch (err) {
     log(errorText(err));
+    failures.push(`${repo.name}: ${errorText(err)}`);
   }
 
   writeResult(repo.name, status);
@@ -165,7 +185,10 @@ async function handle(repo) {
   });
 
   console.log(`Done — ${tally.updated} updated, ${tally.unchanged} unchanged, ${tally.failed} failed`);
-  if (tally.failed) process.exitCode = 1;
+  if (tally.failed) {
+    console.log(["", "Failed repos:", ...failures].join("\n"));
+    process.exitCode = 1;
+  }
 })().catch((err) => {
   console.error(redact(err.message));
   process.exit(1);

@@ -1,5 +1,5 @@
 // Shared helpers. Node built-ins only — the workflow never installs anything.
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 
 const secrets = [];
 
@@ -26,14 +26,25 @@ export function rateLimitError(message, seconds = 60) {
   return err;
 }
 
-export function git(args, { allowFail = false } = {}) {
-  const res = spawnSync("git", args, { encoding: "utf8", maxBuffer: 1 << 26 });
-  if (res.error) throw res.error;
-  const out = redact(`${res.stdout || ""}${res.stderr || ""}`.trim());
-  if (res.status !== 0 && !allowFail) {
-    throw RATE_LIMITED.test(out) ? rateLimitError(out) : new Error(out || `git ${args[0]} exited ${res.status}`);
-  }
-  return { ok: res.status === 0, out };
+const GIT_TIMEOUT_MS = 10 * 60_000;
+
+// Must stay async: a synchronous spawn would block the event loop and serialise the whole pool.
+export function git(args, { allowFail = false, timeoutMs = GIT_TIMEOUT_MS } = {}) {
+  const options = { encoding: "utf8", maxBuffer: 1 << 26, timeout: timeoutMs };
+  return new Promise((resolve, reject) => {
+    execFile("git", args, options, (error, stdout, stderr) => {
+      // A string code means git never ran or overflowed the buffer; a number is its exit status.
+      if (typeof error?.code === "string") return reject(new Error(redact(error.message)));
+      let out = redact(`${stdout}${stderr}`.trim());
+      if (error?.killed) out = `git timed out after ${timeoutMs / 1000}s
+${out}`.trim();
+      if (error && !allowFail) {
+        const message = out || `git exited ${error.code}`;
+        return reject(RATE_LIMITED.test(out) ? rateLimitError(message) : new Error(message));
+      }
+      resolve({ ok: !error, out });
+    });
+  });
 }
 
 // GitHub advertises refs/pull/*, GitLab adds refs/merge_requests/* — neither survives a mirror.
@@ -50,8 +61,8 @@ export function parseRefs(lsRemoteOutput) {
 }
 
 // null means unreadable, never empty, so a failed lookup falls back to a full mirror.
-export function remoteRefs(url) {
-  const { ok, out } = git(["ls-remote", url], { allowFail: true });
+export async function remoteRefs(url) {
+  const { ok, out } = await git(["ls-remote", url], { allowFail: true });
   if (!ok && RATE_LIMITED.test(out)) throw rateLimitError(out);
   return ok ? parseRefs(out) : null;
 }

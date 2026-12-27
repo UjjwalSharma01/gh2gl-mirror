@@ -222,10 +222,10 @@ async function ensureRepo(repo, log) {
   return url;
 }
 
-function mirror(repo, tgUrl, log) {
+async function mirror(repo, tgUrl, log) {
   const ghUrl = `https://x-access-token:${GH_TOKEN}@github.com/${GH_USER}/${repo.name}.git`;
 
-  if (sameRefs(remoteRefs(ghUrl), remoteRefs(tgUrl))) {
+  if (sameRefs(await remoteRefs(ghUrl), await remoteRefs(tgUrl))) {
     log("refs already match, clone skipped");
     return "unchanged";
   }
@@ -233,8 +233,8 @@ function mirror(repo, tgUrl, log) {
   const work = mkdtempSync(join(tmpdir(), "mirror-"));
   try {
     const bare = join(work, "repo.git");
-    git(["clone", "--mirror", ghUrl, bare]);
-    const { out } = git(["-C", bare, "push", "--prune", tgUrl, ...REFSPECS]);
+    await git(["clone", "--mirror", ghUrl, bare]);
+    const { out } = await git(["-C", bare, "push", "--prune", tgUrl, ...REFSPECS]);
     if (out) log(out);
     return out.includes("Everything up-to-date") ? "unchanged" : "updated";
   } finally {
