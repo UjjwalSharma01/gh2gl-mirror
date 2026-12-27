@@ -1,8 +1,7 @@
-// Lists every public repo you own (includes forks + archived) and emits the Tangled matrix.
-// Tangled has no private repos, so private ones are never listed.
+// Lists every repo you own (includes private, forks and archived) and emits the Tangled matrix.
 import { appendFileSync } from "node:fs";
 
-const { GH_USER, GH_TOKEN, MAX_BATCHES, GITHUB_OUTPUT } = process.env;
+const { GH_USER, GH_TOKEN, MAX_BATCHES, ONLY_REPO, GITHUB_OUTPUT } = process.env;
 if (!GH_USER || !GH_TOKEN) {
   console.error("Missing GH_USER or GH_TOKEN");
   process.exit(1);
@@ -38,11 +37,16 @@ async function gh(path, query = {}) {
     });
     if (list.length === 0) break;
     for (const r of list) {
-      if (r.owner?.login !== GH_USER || r.private) continue;
+      if (r.owner?.login !== GH_USER) continue;
       repos.push({ name: r.name, branch: r.default_branch, description: r.description, homepage: r.homepage });
     }
     if (list.length < per_page) break;
     page++;
+  }
+
+  if (ONLY_REPO) {
+    repos = repos.filter((r) => r.name === ONLY_REPO);
+    if (!repos.length) throw new Error("The repository named in 'only' was not found");
   }
 
   const batchCount = Math.max(1, Math.min(Number(MAX_BATCHES) || 25, repos.length));

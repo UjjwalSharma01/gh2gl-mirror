@@ -6,6 +6,15 @@ on:
     workflows: ['GH → GL Backup (staged, parallel)']
     types: [completed]
   workflow_dispatch:
+    inputs:
+      only:
+        description: Mirror just this repository (exact name), for testing
+        type: string
+        default: ''
+      full:
+        description: Re-upload everything, including LFS, even if refs match
+        type: boolean
+        default: false
 
 concurrency:
   group: gh2tangled-mirror
@@ -29,22 +38,23 @@ jobs:
         with:
           fetch-depth: 1
           sparse-checkout: scripts
-      - name: Discover public repos (includes forks + archived)
+      - name: Discover repos (includes private, forks + archived)
         id: out
         env:
           GH_USER: ${{ github.repository_owner }}
           GH_TOKEN: ${{ secrets.GH_PAT }}
           MAX_BATCHES: '25'
+          ONLY_REPO: ${{ inputs.only }}
         run: node scripts/tangled/discover.js
 
   mirror:
     needs: discover
     if: ${{ needs.discover.result == 'success' && needs.discover.outputs.repo_count != '0' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 25
+      max-parallel: 5
       matrix:
         batch: ${{ fromJson(needs.discover.outputs.batches) }}
     steps:
@@ -64,6 +74,8 @@ jobs:
           TANGLED_KNOT: ${{ vars.TANGLED_KNOT }}
           TANGLED_APP_PASSWORD: ${{ secrets.TANGLED_APP_PASSWORD }}
           TANGLED_SSH_KEY: ${{ secrets.TANGLED_SSH_KEY }}
+          FORCE_FULL: ${{ inputs.full }}
+          TANGLED_IMPORT_TOKEN: ${{ secrets.TANGLED_IMPORT_TOKEN }}
           RESULTS_DIR: ${{ github.workspace }}/tangled-results
         run: node scripts/tangled/mirror.js
       - name: Upload batch results

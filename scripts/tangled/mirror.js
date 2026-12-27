@@ -1,4 +1,4 @@
-// Ensures Tangled repos exist and mirrors this job's slice of the public repo list into them.
+// Mirrors this job's slice of the repo list into private Tangled repos. It never pushes to a public one.
 // The repo declaration lives on your PDS, the git data and manifest on a knot, and pushes go over SSH only.
 import { resolveTxt } from "node:dns/promises";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
@@ -18,25 +18,26 @@ const {
   TANGLED_APP_PASSWORD,
   TANGLED_SSH_KEY,
   TANGLED_KNOT,
+  TANGLED_IMPORT_TOKEN,
   RESULTS_DIR,
+  FORCE_FULL,
   CONCURRENCY,
 } = process.env;
 
-for (const key of ["REPOS_JSON", "BATCH_INDEX", "BATCH_COUNT", "GH_USER", "GH_TOKEN", "TANGLED_HANDLE", "TANGLED_APP_PASSWORD", "TANGLED_SSH_KEY"]) {
+for (const key of ["REPOS_JSON", "BATCH_INDEX", "BATCH_COUNT", "GH_USER", "GH_TOKEN", "TANGLED_HANDLE", "TANGLED_APP_PASSWORD", "TANGLED_SSH_KEY", "TANGLED_IMPORT_TOKEN"]) {
   if (!process.env[key]) {
     console.error(`Missing env: ${key}`);
     process.exit(1);
   }
 }
 
-registerSecrets(GH_TOKEN, TANGLED_APP_PASSWORD);
+registerSecrets(GH_TOKEN, TANGLED_APP_PASSWORD, TANGLED_IMPORT_TOKEN);
 
 const DECLARATION_NSID = "org.tangled.repo.declaration";
-const MANIFEST_NSID = "org.tangled.repo.manifest";
-const ATTESTATION_NSID = "org.tangled.graph.attestation";
 const DEFAULT_KNOT = "knot1.tangled.sh";
 const KNOT = TANGLED_KNOT || DEFAULT_KNOT;
 const KNOT_URL = `https://${KNOT}`;
+const KNOT_DID = `did:web:${KNOT}`;
 const SSH_HOST = KNOT === DEFAULT_KNOT ? "tangled.org" : KNOT;
 
 // A GitHub mirror clone also carries refs/pull/*, which Tangled would keep.
@@ -62,8 +63,6 @@ function recordMeta(repo) {
     website: homepage ? (/^https?:\/\//i.test(homepage) ? homepage : `https://${homepage}`) : undefined,
   };
 }
-
-const changedKeys = (value, meta) => Object.keys(meta).filter((k) => JSON.stringify(value[k]) !== JSON.stringify(meta[k]));
 
 // Memoizes an async lookup, but forgets a failure so the next caller retries it.
 function lazy(fn) {
@@ -132,7 +131,6 @@ const identity = lazy(async () => {
   return { did, pds: await resolvePds(did) };
 });
 
-// Only needed to create or update repos, so a run where nothing changed never logs in.
 const session = lazy(async () => {
   const { did, pds } = await identity();
   const { accessJwt } = await xrpc(pds, "com.atproto.server.createSession", {
@@ -151,23 +149,38 @@ async function serviceToken(aud, lxm) {
   return token;
 }
 
-async function attest({ uri, cid, "x-tngl-change": change }) {
-  const { did, pds } = await identity();
-  await xrpc(pds, "com.atproto.repo.createRecord", {
-    token: await session(),
-    body: {
-      repo: did,
-      collection: ATTESTATION_NSID,
-      record: { $type: ATTESTATION_NSID, subject: { uri, cid }, ...(change && { change }), createdAt: new Date().toISOString() },
-    },
+// The knot lists only private repos here, so anything missing is treated as public.
+async function assertPrivate(repoDid) {
+  const { spaces } = await xrpc(KNOT_URL, "org.tangled.space.listSpaces", {
+    token: await serviceToken(KNOT_DID, "org.tangled.space.listSpaces"),
+    query: { spaces: repoDid },
   });
+  if (!spaces?.some((space) => space.uri === repoDid)) {
+    throw new Error("Tangled repo is not confirmed private, so nothing was pushed. Delete it and run again.");
+  }
 }
 
+async function waitForImport(repoDid) {
+  for (let i = 0; i < 60; i++) {
+    const { status, reason } = await xrpc(KNOT_URL, "org.tangled.repo.getImportStatus", {
+      token: await serviceToken(repoDid, "org.tangled.repo.getImportStatus"),
+      query: { repo: repoDid },
+    });
+    if (status === "failed" || status === "partial") throw new Error(`import ${status}: ${reason ?? "no reason given"}`);
+    if (status !== "fetching") return;
+    await new Promise((resolve) => setTimeout(resolve, 10_000));
+  }
+  throw new Error("import still running after 10 minutes");
+}
+
+// The import brings refs but maybe not LFS objects, so matching refs can't be trusted for a new repo.
+const imported = new Set();
+
+// Returns null for an empty GitHub repo, which has nothing to import.
 async function ensureRepo(repo, log) {
   const rkey = tangledSlug(repo.name);
   const { did, pds } = await identity();
-  const url = `ssh://${did}@${SSH_HOST}/${TANGLED_HANDLE}/${rkey}`;
-  const meta = recordMeta(repo);
+  const urlFor = (repoDid) => `ssh://git@${SSH_HOST}/${repoDid}`;
 
   let declaration;
   try {
@@ -177,37 +190,30 @@ async function ensureRepo(repo, log) {
   }
 
   if (declaration) {
-    const repoDid = declaration.value.repo;
-    const manifest = await xrpc(KNOT_URL, "com.atproto.repo.getRecord", {
-      query: { repo: repoDid, collection: MANIFEST_NSID, rkey: "self" },
-    });
-    const changed = changedKeys(manifest.value, meta);
-    if (changed.length) {
-      // Merged onto the stored manifest so fields set elsewhere (spindle, topics, ...) survive.
-      const { "x-tngl-editor": _, defaultBranch: __, ...stored } = manifest.value;
-      const written = await xrpc(KNOT_URL, "com.atproto.repo.putRecord", {
-        token: await serviceToken(repoDid, "com.atproto.repo.putRecord"),
-        body: {
-          repo: repoDid,
-          collection: MANIFEST_NSID,
-          rkey: "self",
-          record: { ...stored, ...meta },
-          swapRecord: manifest.cid,
-        },
-      });
-      await attest(written);
-      log(`updated ${changed.join(", ")}`);
-    }
-    return url;
+    await assertPrivate(declaration.value.repo);
+    return urlFor(declaration.value.repo);
   }
 
-  // Not idempotent: a retry after a failed declaration write gets a conflict for this name.
+  const source = `https://x-access-token:${TANGLED_IMPORT_TOKEN}@github.com/${GH_USER}/${repo.name}.git`;
+  const refs = await remoteRefs(source);
+  if (!refs) throw new Error("the import token cannot read this GitHub repo");
+  if (!refs.size) return null;
+
+  // Importing keeps the SHA-1 history; an empty Tangled repo would be SHA-256 and refuse it.
   const createdAt = new Date().toISOString();
   const { did: repoDid } = await xrpc(KNOT_URL, "org.tangled.repo.createRepo", {
-    token: await serviceToken(`did:web:${KNOT}`, "org.tangled.repo.createRepo"),
-    body: { name: rkey, defaultBranch: repo.branch || "main", createdAt, ...meta },
+    token: await serviceToken(KNOT_DID, "org.tangled.repo.createRepo"),
+    body: {
+      name: rkey,
+      private: true,
+      createdAt,
+      ...recordMeta(repo),
+      source: { $type: "org.tangled.repo.defs#sourceExternal", uri: source },
+    },
   });
   if (!repoDid) throw new Error(`knot ${KNOT} returned no repo DID`);
+  await assertPrivate(repoDid);
+  imported.add(repo.name);
 
   await xrpc(pds, "com.atproto.repo.createRecord", {
     token: await session(),
@@ -218,14 +224,16 @@ async function ensureRepo(repo, log) {
       record: { $type: DECLARATION_NSID, repo: repoDid, createdAt },
     },
   });
-  log("created repo");
-  return url;
+  await waitForImport(repoDid);
+  log("created private repo");
+  return urlFor(repoDid);
 }
 
 async function mirror(repo, tgUrl, log) {
   const ghUrl = `https://x-access-token:${GH_TOKEN}@github.com/${GH_USER}/${repo.name}.git`;
 
-  if (sameRefs(await remoteRefs(ghUrl), await remoteRefs(tgUrl))) {
+  const full = FORCE_FULL === "true" || imported.has(repo.name);
+  if (!full && sameRefs(await remoteRefs(ghUrl), await remoteRefs(tgUrl))) {
     log("refs already match, clone skipped");
     return "unchanged";
   }
@@ -234,6 +242,10 @@ async function mirror(repo, tgUrl, log) {
   try {
     const bare = join(work, "repo.git");
     await git(["clone", "--mirror", ghUrl, bare]);
+    // A mirror clone carries only LFS pointers, so the objects are copied separately.
+    const lfs = { timeoutMs: 45 * 60_000 };
+    await git(["-C", bare, "lfs", "fetch", "--all", "origin"], lfs);
+    await git(["-C", bare, "lfs", "push", "--all", tgUrl], lfs);
     const { out } = await git(["-C", bare, "push", "--prune", tgUrl, ...REFSPECS]);
     if (out) log(out);
     return out.includes("Everything up-to-date") ? "unchanged" : "updated";
@@ -261,9 +273,14 @@ async function handle(repo) {
     const tgUrl = await withRetry(() => ensureRepo(repo, log), {
       onRetry: (n, err) => log(`ensure attempt ${n} failed: ${errorText(err)}`),
     });
-    status = await withRetry(() => mirror(repo, tgUrl, log), {
-      onRetry: (n, err) => log(`mirror attempt ${n} failed: ${errorText(err)}`),
-    });
+    if (tgUrl) {
+      status = await withRetry(() => mirror(repo, tgUrl, log), {
+        onRetry: (n, err) => log(`mirror attempt ${n} failed: ${errorText(err)}`),
+      });
+    } else {
+      log("empty on GitHub, skipped");
+      status = "unchanged";
+    }
   } catch (err) {
     log(errorText(err));
   }
