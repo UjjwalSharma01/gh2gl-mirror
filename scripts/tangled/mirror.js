@@ -1,5 +1,5 @@
 // Mirrors this job's slice of the repo list into private Tangled repos. It never pushes to a public one.
-// The repo declaration lives on your PDS, the git data and manifest on a knot, and pushes go over SSH only.
+// The repo declaration lives in Tangled's private pocket service, the git data and manifest on a knot, and pushes go over SSH only.
 import { resolveTxt } from "node:dns/promises";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,6 +34,8 @@ for (const key of ["REPOS_JSON", "BATCH_INDEX", "BATCH_COUNT", "GH_USER", "GH_TO
 registerSecrets(GH_TOKEN, TANGLED_APP_PASSWORD, TANGLED_IMPORT_TOKEN);
 
 const DECLARATION_NSID = "org.tangled.repo.declaration";
+const POCKET_URL = "https://api.tangled.org";
+const POCKET_DID = "did:web:tangled.org"; // the audience the website reads under
 const DEFAULT_KNOT = "knot1.tangled.sh";
 const KNOT = TANGLED_KNOT || DEFAULT_KNOT;
 const KNOT_URL = `https://${KNOT}`;
@@ -176,15 +178,21 @@ async function waitForImport(repoDid) {
 // The import brings refs but maybe not LFS objects, so matching refs can't be trusted for a new repo.
 const imported = new Set();
 
+// Private repos are declared in pocket, not on the PDS, so their names stay private.
+async function pocket(method, options) {
+  const nsid = `com.bad-example.pocket.${method}`;
+  return xrpc(POCKET_URL, nsid, { token: await serviceToken(POCKET_DID, nsid), ...options });
+}
+
 // Returns null for an empty GitHub repo, which has nothing to import.
 async function ensureRepo(repo, log) {
   const rkey = tangledSlug(repo.name);
-  const { did, pds } = await identity();
+  const { did } = await identity();
   const urlFor = (repoDid) => `ssh://git@${SSH_HOST}/${repoDid}`;
 
   let declaration;
   try {
-    declaration = await xrpc(pds, "com.atproto.repo.getRecord", { query: { repo: did, collection: DECLARATION_NSID, rkey } });
+    declaration = await pocket("getRecord", { query: { repo: did, collection: DECLARATION_NSID, rkey } });
   } catch (err) {
     if (err.code !== "RecordNotFound") throw err;
   }
@@ -215,8 +223,7 @@ async function ensureRepo(repo, log) {
   await assertPrivate(repoDid);
   imported.add(repo.name);
 
-  await xrpc(pds, "com.atproto.repo.createRecord", {
-    token: await session(),
+  await pocket("putRecord", {
     body: {
       repo: did,
       collection: DECLARATION_NSID,

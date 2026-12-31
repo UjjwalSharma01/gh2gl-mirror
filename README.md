@@ -64,6 +64,7 @@ scripts/
 |---|---|
 | `TANGLED_SSH_KEY` | Private half of an SSH key whose public half is added under Tangled *Settings → Keys* (Tangled pushes are SSH only) |
 | `TANGLED_APP_PASSWORD` | App password for your Tangled account, used only when a repo needs creating or updating |
+| `TANGLED_IMPORT_TOKEN` | GitHub token with read access to your repos. It is sent to Tangled so it can import them |
 
 | Variable | Purpose |
 |---|---|
@@ -112,7 +113,7 @@ Both workflows have the same three jobs.
 ### Job 1 — `discover`
 - Runs `scripts/<gitlab|tangled>/discover.js` using your GitHub token
 - Collects **all repos you own** (archived — and forks by default); GitLab gets public and
-  private, Tangled gets public only
+  private, and so does Tangled
 - Emits the repo list plus a batch index list for the next job's matrix
 
 ### Job 2 — `backup` / `mirror` (matrix over batches)
@@ -124,10 +125,10 @@ from the list and processes `CONCURRENCY` of them at a time via `scripts/<gitlab
    - **GitLab**: resolves your **namespace** once per job, creates the project, and sets visibility
      to `private` only when it isn't already. GitLab has no website field, so the GitHub homepage is
      appended to the description (`description · https://…`)
-   - **Tangled**: checks your PDS for the `org.tangled.repo.declaration` record; if missing, creates
-     the repo on the knot and writes the declaration, otherwise updates the repo's manifest on the
-     knot and attests the change on your PDS. Descriptions over Tangled's 140-character limit are
-     trimmed with `…`. Runs where nothing changed never log in
+   - **Tangled**: looks for the repo's `org.tangled.repo.declaration` record in Tangled's private
+     pocket service, so private repo names stay off your public PDS. If it is missing, creates a
+     **private** repo on the knot, importing from GitHub, and saves the record. Nothing is pushed
+     unless the knot confirms the repo is private
 2. **Compare** — `git ls-remote` on both sides; when `refs/heads`, `refs/tags` and `refs/notes`
    already match, the clone is skipped and the repo is recorded as `unchanged`
 3. **Mirror** — otherwise `git clone --mirror` from GitHub, then
